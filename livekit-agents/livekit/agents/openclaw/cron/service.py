@@ -1,0 +1,426 @@
+"""CronService: persistent scheduling engine for agent tasks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .types import CronJob, CronJobState, CronPayload, CronSchedule, CronStore
+
+logger = logging.getLogger("livekit.agents.openclaw.cron")
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
+    """Compute next run time in milliseconds."""
+    if schedule.kind == "at":
+        if schedule.at_ms and schedule.at_ms > now_ms:
+            return schedule.at_ms
+        return None
+
+    if schedule.kind == "every":
+        if not schedule.every_ms or schedule.every_ms <= 0:
+            return None
+        return now_ms + schedule.every_ms
+
+    if schedule.kind == "cron" and schedule.expr:
+        try:
+            from zoneinfo import ZoneInfo
+
+            from croniter import croniter
+
+            base_time = now_ms / 1000
+            tz = (
+                ZoneInfo(schedule.tz)
+                if schedule.tz
+                else datetime.now().astimezone().tzinfo
+            )
+            base_dt = datetime.fromtimestamp(base_time, tz=tz)
+            cron = croniter(schedule.expr, base_dt)
+            next_dt = cron.get_next(datetime)
+            return int(next_dt.timestamp() * 1000)
+        except Exception:
+            logger.warning(
+                "Failed to compute cron next run for expr='%s'", schedule.expr
+            )
+            return None
+
+    return None
+
+
+def _validate_schedule(schedule: CronSchedule) -> None:
+    """Validate schedule fields before creating a job."""
+    if schedule.tz and schedule.kind != "cron":
+        raise ValueError("tz can only be used with cron schedules")
+
+    if schedule.kind == "cron" and schedule.tz:
+        try:
+            from zoneinfo import ZoneInfo
+
+            ZoneInfo(schedule.tz)
+        except Exception:
+            raise ValueError(f"unknown timezone '{schedule.tz}'") from None
+
+
+class CronService:
+    """Service for managing and executing scheduled jobs.
+
+    Jobs are persisted to a JSON file and survive restarts.
+    The service runs an async timer loop that triggers job execution
+    via the on_job callback.
+    """
+
+    def __init__(
+        self,
+        store_path: Path,
+        on_job: Callable[[CronJob], Awaitable[str | None]] | None = None,
+    ) -> None:
+        self._store_path = store_path
+        self.on_job = on_job
+        self._store: CronStore | None = None
+        self._last_mtime: float = 0.0
+        self._timer_task: asyncio.Task[None] | None = None
+        self._running = False
+
+    @property
+    def store_path(self) -> Path:
+        return self._store_path
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def _load_store(self) -> CronStore:
+        """Load jobs from disk, auto-reloading on external modification."""
+        if self._store and self._store_path.exists():
+            mtime = self._store_path.stat().st_mtime
+            if mtime != self._last_mtime:
+                logger.info("Cron store modified externally, reloading")
+                self._store = None
+
+        if self._store:
+            return self._store
+
+        if self._store_path.exists():
+            try:
+                data = json.loads(
+                    self._store_path.read_text(encoding="utf-8")
+                )
+                jobs = [self._deserialize_job(j) for j in data.get("jobs", [])]
+                self._store = CronStore(jobs=jobs)
+                self._last_mtime = self._store_path.stat().st_mtime
+            except Exception as e:
+                logger.warning("Failed to load cron store: %s", e)
+                self._store = CronStore()
+        else:
+            self._store = CronStore()
+
+        return self._store
+
+    def _save_store(self) -> None:
+        """Persist jobs to disk."""
+        if not self._store:
+            return
+
+        self._store_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "version": self._store.version,
+            "jobs": [self._serialize_job(j) for j in self._store.jobs],
+        }
+        self._store_path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self._last_mtime = self._store_path.stat().st_mtime
+
+    async def start(self) -> None:
+        """Start the cron service timer loop."""
+        self._running = True
+        self._load_store()
+        self._recompute_next_runs()
+        self._save_store()
+        self._arm_timer()
+        job_count = len(self._store.jobs) if self._store else 0
+        logger.info("Cron service started with %d jobs", job_count)
+
+    def stop(self) -> None:
+        """Stop the cron service."""
+        self._running = False
+        if self._timer_task:
+            self._timer_task.cancel()
+            self._timer_task = None
+        logger.info("Cron service stopped")
+
+    def list_jobs(self, *, include_disabled: bool = False) -> list[CronJob]:
+        """List all jobs, optionally including disabled ones."""
+        store = self._load_store()
+        jobs = (
+            store.jobs
+            if include_disabled
+            else [j for j in store.jobs if j.enabled]
+        )
+        return sorted(
+            jobs, key=lambda j: j.state.next_run_at_ms or float("inf")
+        )
+
+    def add_job(
+        self,
+        name: str,
+        schedule: CronSchedule,
+        message: str,
+        *,
+        deliver: bool = False,
+        channel: str | None = None,
+        to: str | None = None,
+        delete_after_run: bool = False,
+    ) -> CronJob:
+        """Add a new scheduled job."""
+        store = self._load_store()
+        _validate_schedule(schedule)
+        now = _now_ms()
+
+        job = CronJob(
+            id=str(uuid.uuid4())[:8],
+            name=name,
+            enabled=True,
+            schedule=schedule,
+            payload=CronPayload(
+                kind="agent_turn",
+                message=message,
+                deliver=deliver,
+                channel=channel,
+                to=to,
+            ),
+            state=CronJobState(
+                next_run_at_ms=_compute_next_run(schedule, now)
+            ),
+            created_at_ms=now,
+            updated_at_ms=now,
+            delete_after_run=delete_after_run,
+        )
+
+        store.jobs.append(job)
+        self._save_store()
+        self._arm_timer()
+        logger.info("Added job '%s' (%s)", name, job.id)
+        return job
+
+    def remove_job(self, job_id: str) -> bool:
+        """Remove a job by ID."""
+        store = self._load_store()
+        before = len(store.jobs)
+        store.jobs = [j for j in store.jobs if j.id != job_id]
+        removed = len(store.jobs) < before
+
+        if removed:
+            self._save_store()
+            self._arm_timer()
+            logger.info("Removed job %s", job_id)
+        return removed
+
+    def enable_job(self, job_id: str, *, enabled: bool = True) -> CronJob | None:
+        """Enable or disable a job."""
+        store = self._load_store()
+        for job in store.jobs:
+            if job.id == job_id:
+                job.enabled = enabled
+                job.updated_at_ms = _now_ms()
+                if enabled:
+                    job.state.next_run_at_ms = _compute_next_run(
+                        job.schedule, _now_ms()
+                    )
+                else:
+                    job.state.next_run_at_ms = None
+                self._save_store()
+                self._arm_timer()
+                return job
+        return None
+
+    async def run_job(self, job_id: str, *, force: bool = False) -> bool:
+        """Manually trigger a job execution."""
+        store = self._load_store()
+        for job in store.jobs:
+            if job.id == job_id:
+                if not force and not job.enabled:
+                    return False
+                await self._execute_job(job)
+                self._save_store()
+                self._arm_timer()
+                return True
+        return False
+
+    def status(self) -> dict[str, Any]:
+        """Get service status summary."""
+        store = self._load_store()
+        return {
+            "enabled": self._running,
+            "jobs": len(store.jobs),
+            "next_wake_at_ms": self._get_next_wake_ms(),
+        }
+
+    def _recompute_next_runs(self) -> None:
+        """Recompute next run times for all enabled jobs."""
+        if not self._store:
+            return
+        now = _now_ms()
+        for job in self._store.jobs:
+            if job.enabled:
+                job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
+
+    def _get_next_wake_ms(self) -> int | None:
+        """Get the earliest next run time across all jobs."""
+        if not self._store:
+            return None
+        times = [
+            j.state.next_run_at_ms
+            for j in self._store.jobs
+            if j.enabled and j.state.next_run_at_ms
+        ]
+        return min(times) if times else None
+
+    def _arm_timer(self) -> None:
+        """Schedule the next timer tick."""
+        if self._timer_task:
+            self._timer_task.cancel()
+
+        next_wake = self._get_next_wake_ms()
+        if not next_wake or not self._running:
+            return
+
+        delay_ms = max(0, next_wake - _now_ms())
+        delay_s = delay_ms / 1000
+
+        async def tick() -> None:
+            await asyncio.sleep(delay_s)
+            if self._running:
+                await self._on_timer()
+
+        self._timer_task = asyncio.create_task(tick())
+
+    async def _on_timer(self) -> None:
+        """Handle timer tick: run due jobs."""
+        self._load_store()
+        if not self._store:
+            return
+
+        now = _now_ms()
+        due_jobs = [
+            j
+            for j in self._store.jobs
+            if j.enabled and j.state.next_run_at_ms and now >= j.state.next_run_at_ms
+        ]
+
+        for job in due_jobs:
+            await self._execute_job(job)
+
+        self._save_store()
+        self._arm_timer()
+
+    async def _execute_job(self, job: CronJob) -> None:
+        """Execute a single job via the on_job callback."""
+        start_ms = _now_ms()
+        logger.info("Executing job '%s' (%s)", job.name, job.id)
+
+        try:
+            if self.on_job:
+                await self.on_job(job)
+            job.state.last_status = "ok"
+            job.state.last_error = None
+            logger.info("Job '%s' completed", job.name)
+        except Exception as e:
+            job.state.last_status = "error"
+            job.state.last_error = str(e)
+            logger.error("Job '%s' failed: %s", job.name, e)
+
+        job.state.last_run_at_ms = start_ms
+        job.updated_at_ms = _now_ms()
+
+        if job.schedule.kind == "at":
+            if job.delete_after_run:
+                self._store.jobs = [
+                    j for j in self._store.jobs if j.id != job.id
+                ]
+            else:
+                job.enabled = False
+                job.state.next_run_at_ms = None
+        else:
+            job.state.next_run_at_ms = _compute_next_run(
+                job.schedule, _now_ms()
+            )
+
+    @staticmethod
+    def _serialize_job(job: CronJob) -> dict[str, Any]:
+        """Convert a CronJob to a JSON-serializable dict."""
+        return {
+            "id": job.id,
+            "name": job.name,
+            "enabled": job.enabled,
+            "schedule": {
+                "kind": job.schedule.kind,
+                "atMs": job.schedule.at_ms,
+                "everyMs": job.schedule.every_ms,
+                "expr": job.schedule.expr,
+                "tz": job.schedule.tz,
+            },
+            "payload": {
+                "kind": job.payload.kind,
+                "message": job.payload.message,
+                "deliver": job.payload.deliver,
+                "channel": job.payload.channel,
+                "to": job.payload.to,
+            },
+            "state": {
+                "nextRunAtMs": job.state.next_run_at_ms,
+                "lastRunAtMs": job.state.last_run_at_ms,
+                "lastStatus": job.state.last_status,
+                "lastError": job.state.last_error,
+            },
+            "createdAtMs": job.created_at_ms,
+            "updatedAtMs": job.updated_at_ms,
+            "deleteAfterRun": job.delete_after_run,
+        }
+
+    @staticmethod
+    def _deserialize_job(data: dict[str, Any]) -> CronJob:
+        """Reconstruct a CronJob from a JSON dict."""
+        sched = data.get("schedule", {})
+        payload = data.get("payload", {})
+        state = data.get("state", {})
+
+        return CronJob(
+            id=data["id"],
+            name=data["name"],
+            enabled=data.get("enabled", True),
+            schedule=CronSchedule(
+                kind=sched["kind"],
+                at_ms=sched.get("atMs"),
+                every_ms=sched.get("everyMs"),
+                expr=sched.get("expr"),
+                tz=sched.get("tz"),
+            ),
+            payload=CronPayload(
+                kind=payload.get("kind", "agent_turn"),
+                message=payload.get("message", ""),
+                deliver=payload.get("deliver", False),
+                channel=payload.get("channel"),
+                to=payload.get("to"),
+            ),
+            state=CronJobState(
+                next_run_at_ms=state.get("nextRunAtMs"),
+                last_run_at_ms=state.get("lastRunAtMs"),
+                last_status=state.get("lastStatus"),
+                last_error=state.get("lastError"),
+            ),
+            created_at_ms=data.get("createdAtMs", 0),
+            updated_at_ms=data.get("updatedAtMs", 0),
+            delete_after_run=data.get("deleteAfterRun", False),
+        )
